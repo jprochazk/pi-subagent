@@ -68,6 +68,12 @@ subagent stop a1b2c3
 subagent list
 ```
 
+Start a new subagent from a stopped run's transcript:
+
+```sh
+subagent resume ~/.pi/agent/sessions/subagents/<file>.jsonl --prompt "Continue with the tests"
+```
+
 Use `/subagent` to select and attach to an active child. The status widget shows active names (or handles for unnamed runs) and their current state.
 
 ## Isolation
@@ -80,4 +86,4 @@ Optional spawn flags:
 - `--no-prompt-templates`: disable prompt templates
 - `--no-context-files`: ignore repository instruction files
 
-Nested subagents are disabled. Child sessions do not receive the subagent skill. Children survive `/reload`. When their spawning Pi session quits or is replaced, running children are suspended: the process stops, but transcript and metadata are kept. Resuming that parent session relaunches them idle with their full history. `subagent stop` removes a run permanently.
+Nested subagents are disabled. Child sessions do not receive the subagent skill. Children survive `/reload`. When their spawning Pi session quits or is replaced, running children are suspended: the process stops, but transcript and metadata are kept. Resuming that parent session relaunches them idle with their full history. `subagent stop` removes a run permanently, but keeps its transcript in `~/.pi/agent/sessions/subagents/`. Each transcript contains a `subagent` custom entry with the handle and the spawning session.

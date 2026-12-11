@@ -72,6 +72,29 @@ export function getRunsDir(): string {
 	return join(getAgentDir(), "subagents");
 }
 
+export function getSubagentSessionsDir(): string {
+	return join(getAgentDir(), "sessions", "subagents");
+}
+
+export function readSessionCwd(sessionFile: string): string | undefined {
+	let content: string;
+	try {
+		content = readFileSync(sessionFile, "utf8");
+	} catch {
+		return undefined;
+	}
+	const [firstLine] = content.split("\n", 1);
+	try {
+		const header: unknown = JSON.parse(firstLine);
+		if (typeof header !== "object" || header === null) return undefined;
+		const record = header as Record<string, unknown>;
+		if (record.type !== "session" || typeof record.cwd !== "string") return undefined;
+		return record.cwd;
+	} catch {
+		return undefined;
+	}
+}
+
 export function metadataPath(runDir: string): string {
 	return join(runDir, "metadata.json");
 }

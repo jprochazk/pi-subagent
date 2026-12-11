@@ -27,6 +27,19 @@ function isInboxMessage(value: unknown): value is InboxMessage {
 	return typeof message.message === "string" && (message.delivery === "auto" || message.delivery === "followUp");
 }
 
+interface SubagentEntryData {
+	handle: string;
+	name?: string;
+	parentSessionId?: string;
+	parentSessionFile?: string;
+}
+
+function recordsRun(entry: { type: string; customType?: string; data?: unknown }, metadata: RunMetadata): boolean {
+	if (entry.type !== "custom" || entry.customType !== "subagent") return false;
+	const data = entry.data as Partial<SubagentEntryData> | undefined;
+	return data?.handle === metadata.handle && data.parentSessionId === metadata.parentSessionId;
+}
+
 function displayState(metadata: RunMetadata): string {
 	return effectiveRunState(metadata).padEnd(8);
 }
@@ -265,6 +278,18 @@ export default function subagentExtension(pi: ExtensionAPI) {
 			suspended: undefined,
 			error: undefined,
 		});
+		const lastRecord = ctx.sessionManager
+			.getBranch()
+			.findLast((entry) => entry.type === "custom" && entry.customType === "subagent");
+		if (!lastRecord || !recordsRun(lastRecord, metadata)) {
+			const data: SubagentEntryData = {
+				handle: metadata.handle,
+				name: metadata.name,
+				parentSessionId: metadata.parentSessionId,
+				parentSessionFile: metadata.parentSessionFile,
+			};
+			pi.appendEntry("subagent", data);
+		}
 		syncSessionName();
 		if (!timer) {
 			timer = setInterval(() => void processInbox(), 250);

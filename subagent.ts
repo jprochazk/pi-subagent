@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,11 +9,13 @@ import {
 	assistantText,
 	effectiveRunState,
 	getRunsDir,
+	getSubagentSessionsDir,
 	inboxDir,
 	launchRun,
 	listRuns,
 	readLatestAssistant,
 	readMetadata,
+	readSessionCwd,
 	removeRunDir,
 	runDisplayName,
 	isValidRunName,
@@ -37,6 +39,7 @@ function usage(): never {
   subagent spawn [--name <name>] [--provider <provider>] [--model <model>] [--thinking <level>]
     [--cwd <dir>] [--tools <names>] [--no-extensions] [--no-skills]
     [--no-prompt-templates] [--no-context-files] (--prompt <text> | --file <path>)...
+  subagent resume <session-file> [spawn options] [--prompt <text> | --file <path>]...
   subagent status <handle>
   subagent rename <handle> <name>
   subagent send <handle> [--follow-up] <message>
@@ -77,13 +80,22 @@ function generateHandle(): string {
 	fail("Could not allocate a unique subagent handle");
 }
 
-function spawnSubagent(args: string[]): void {
-	if (process.env.PI_SUBAGENT_RUN_DIR) fail("Nested subagents are disabled");
+interface LaunchOptions {
+	name?: string;
+	provider: string;
+	model: string;
+	thinking: string;
+	cwd: string;
+	launchArgs: string[];
+	initialArgs: string[];
+}
+
+function parseLaunchOptions(command: string, args: string[], defaultCwd: string): LaunchOptions {
 	let name: string | undefined;
 	let provider = process.env.PI_PROVIDER;
 	let model = process.env.PI_MODEL;
 	let thinking = process.env.PI_REASONING_LEVEL || "medium";
-	let cwd = process.cwd();
+	let cwd = defaultCwd;
 	let tools: string | undefined;
 	let noExtensions = false;
 	let noSkills = false;
@@ -143,7 +155,7 @@ function spawnSubagent(args: string[]): void {
 				break;
 			}
 			default:
-				fail(`Unknown spawn argument: ${arg}`);
+				fail(`Unknown ${command} argument: ${arg}`);
 		}
 	}
 
@@ -152,15 +164,7 @@ function spawnSubagent(args: string[]): void {
 	if (!VALID_THINKING_LEVELS.has(thinking)) fail(`Invalid thinking level: ${thinking}`);
 	if (tools !== undefined && !tools.split(",").some((name) => name.trim()))
 		fail("--tools requires at least one tool name");
-	if (prompts.length === 0 && files.length === 0) fail("spawn requires at least one --prompt or --file");
 	if (!existsSync(cwd)) fail(`Working directory not found: ${cwd}`);
-
-	const handle = generateHandle();
-	const runDir = runDirForHandle(handle);
-	const sessionFile = join(runDir, "session.jsonl");
-	const tmuxSession = `pi-subagent-${handle}`;
-	mkdirSync(inboxDir(runDir), { recursive: true, mode: 0o700 });
-	writeFileSync(sessionFile, "", { mode: 0o600 });
 
 	const launchArgs: string[] = [];
 	if (tools) launchArgs.push("--tools", tools);
@@ -169,45 +173,99 @@ function spawnSubagent(args: string[]): void {
 	if (noPromptTemplates) launchArgs.push("--no-prompt-templates");
 	if (noContextFiles) launchArgs.push("--no-context-files");
 
+	const initialArgs = files.map((file) => `@${file}`);
+	if (prompts.length > 0) initialArgs.push(command === "spawn" ? `Task:\n${prompts.join("\n\n")}` : prompts.join("\n\n"));
+
+	return { name, provider, model, thinking, cwd, launchArgs, initialArgs };
+}
+
+function startRun(options: LaunchOptions, sessionFile: string, hasStarted: boolean): RunMetadata {
+	const handle = generateHandle();
+	const runDir = runDirForHandle(handle);
+	mkdirSync(inboxDir(runDir), { recursive: true, mode: 0o700 });
+
 	const now = new Date().toISOString();
 	const metadata: RunMetadata = {
 		version: 1,
 		handle,
-		name,
+		name: options.name,
 		parentSessionId: process.env.PI_SESSION_ID || undefined,
 		parentSessionFile: process.env.PI_SESSION_FILE || undefined,
-		tmuxSession,
+		tmuxSession: `pi-subagent-${handle}`,
 		runDir,
 		sessionFile,
-		cwd,
-		provider,
-		model,
-		thinking,
-		launchArgs,
+		cwd: options.cwd,
+		provider: options.provider,
+		model: options.model,
+		thinking: options.thinking,
+		launchArgs: options.launchArgs,
 		state: "starting",
-		hasStarted: false,
+		hasStarted,
 		createdAt: now,
 		updatedAt: now,
 	};
 	writeMetadata(metadata);
 
-	const initialArgs = files.map((file) => `@${file}`);
-	if (prompts.length > 0) initialArgs.push(`Task:\n${prompts.join("\n\n")}`);
 	try {
-		launchRun(metadata, initialArgs);
+		launchRun(metadata, options.initialArgs);
 	} catch (error) {
 		removeRunDir(runDir);
 		throw error;
 	}
+	return metadata;
+}
 
-	process.stdout.write(`Spawned ${runDisplayName(metadata)}\nState: busy\nAttach: tmux attach -t ${tmuxSession}\n`);
+function spawnSubagent(args: string[]): void {
+	if (process.env.PI_SUBAGENT_RUN_DIR) fail("Nested subagents are disabled");
+	const options = parseLaunchOptions("spawn", args, process.cwd());
+	if (options.initialArgs.length === 0) fail("spawn requires at least one --prompt or --file");
+
+	const sessionsDir = getSubagentSessionsDir();
+	mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
+	const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+	const sessionFile = join(sessionsDir, `${timestamp}_${randomBytes(8).toString("hex")}.jsonl`);
+	writeFileSync(sessionFile, "", { mode: 0o600, flag: "wx" });
+
+	let metadata: RunMetadata;
+	try {
+		metadata = startRun(options, sessionFile, false);
+	} catch (error) {
+		rmSync(sessionFile, { force: true });
+		throw error;
+	}
+
+	process.stdout.write(
+		`Spawned ${runDisplayName(metadata)}\nState: busy\nAttach: tmux attach -t ${metadata.tmuxSession}\nTranscript: ${sessionFile}\n`,
+	);
+}
+
+function resumeSubagent(args: string[]): void {
+	if (process.env.PI_SUBAGENT_RUN_DIR) fail("Nested subagents are disabled");
+	const target = args.shift();
+	if (!target || target.startsWith("--")) usage();
+	const sessionFile = resolve(target);
+	if (!existsSync(sessionFile)) fail(`Session file not found: ${sessionFile}`);
+	const sessionCwd = readSessionCwd(sessionFile);
+	if (!sessionCwd) fail(`Not a pi session file: ${sessionFile}`);
+
+	const owner = listRuns().find(
+		(run) => resolve(run.sessionFile) === sessionFile && (run.suspended || tmuxSessionExists(run.tmuxSession)),
+	);
+	if (owner) fail(`Session is already in use by subagent ${runDisplayName(owner)}`);
+
+	const options = parseLaunchOptions("resume", args, existsSync(sessionCwd) ? sessionCwd : process.cwd());
+	const metadata = startRun(options, sessionFile, options.initialArgs.length === 0);
+	const state = options.initialArgs.length === 0 ? "idle" : "busy";
+	process.stdout.write(
+		`Resumed ${runDisplayName(metadata)}\nState: ${state}\nAttach: tmux attach -t ${metadata.tmuxSession}\nTranscript: ${sessionFile}\n`,
+	);
 }
 
 function statusSubagent(args: string[]): void {
 	if (args.length !== 1) usage();
 	const metadata = getRun(args[0]);
 	process.stdout.write(
-		`${runDisplayName(metadata)}: ${effectiveRunState(metadata)} (${metadata.provider}/${metadata.model}, ${metadata.thinking})\nAttach: tmux attach -t ${metadata.tmuxSession}\n`,
+		`${runDisplayName(metadata)}: ${effectiveRunState(metadata)} (${metadata.provider}/${metadata.model}, ${metadata.thinking})\nAttach: tmux attach -t ${metadata.tmuxSession}\nTranscript: ${metadata.sessionFile}\n`,
 	);
 }
 
@@ -290,7 +348,7 @@ async function stopSubagent(args: string[]): Promise<void> {
 	spawnSync("tmux", ["kill-session", "-t", metadata.tmuxSession], { stdio: "ignore" });
 	if (wasRunning) await waitForRunShutdown(metadata.runDir);
 	removeRunDir(metadata.runDir);
-	process.stdout.write(`Stopped ${runDisplayName(metadata)}\n`);
+	process.stdout.write(`Stopped ${runDisplayName(metadata)}\nTranscript: ${metadata.sessionFile}\n`);
 }
 
 function listSubagents(args: string[]): void {
@@ -313,6 +371,9 @@ async function main(): Promise<void> {
 	switch (command) {
 		case "spawn":
 			spawnSubagent(args);
+			break;
+		case "resume":
+			resumeSubagent(args);
 			break;
 		case "status":
 			statusSubagent(args);
